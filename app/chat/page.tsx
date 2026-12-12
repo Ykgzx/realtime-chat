@@ -3,10 +3,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { getSocket } from '@/lib/socket'
 import { getApiUrl } from '@/lib/api'
-import { X, Image as ImageIcon, Send, Loader2, LogOut, MessageSquare, Users, Settings, Menu, Check, CheckCheck } from 'lucide-react'
+import { X, Image as ImageIcon, Send, Loader2, LogOut, MessageSquare, Users, Settings, Menu, Check, CheckCheck, Plus } from 'lucide-react'
 import { useAuth } from '../auth-provider'
 import { useRouter } from 'next/navigation'
 import { ProfileModal } from '@/components/profile-modal'
+import { CreateGroupModal, ChatGroup } from '@/components/create-group-modal'
 
 export interface ChatMessage {
   id?: number
@@ -18,6 +19,7 @@ export interface ChatMessage {
   isPrivate?: boolean
   senderId?: number
   receiverId?: number | null
+  groupId?: number | null
   readAt?: number | null
 }
 
@@ -27,15 +29,24 @@ interface ChatUser {
   avatarUrl?: string | null
 }
 
+type ActiveChat =
+  | { type: 'dm'; user: ChatUser }
+  | { type: 'group'; group: ChatGroup }
+  | null
+
 interface TypingPayload {
   username: string
   senderId?: number
   isPrivate?: boolean
+  groupId?: number
   all?: boolean
 }
 
-const getTypingRoomKey = (isPrivate?: boolean, senderId?: number) =>
-  isPrivate && senderId != null ? `dm:${senderId}` : 'global'
+const getTypingRoomKey = (isPrivate?: boolean, senderId?: number, groupId?: number | null) => {
+  if (groupId != null) return `group:${groupId}`
+  if (isPrivate && senderId != null) return `dm:${senderId}`
+  return null
+}
 
 const removeTypingUser = (
   prev: Record<string, string[]>,
@@ -84,19 +95,21 @@ export default function ChatPage() {
   const [selectedImages, setSelectedImages] = useState<string[]>([])
   const [isConnected, setIsConnected] = useState(false)
   const [isProfileOpen, setIsProfileOpen] = useState(false)
+  const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false)
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false)
 
-  // Private Messaging State
+  // Messaging State (Groups & Direct Messages)
   const [activeUserIds, setActiveUserIds] = useState<number[]>([])
   const [allUsers, setAllUsers] = useState<ChatUser[]>([])
-  const [selectedUser, setSelectedUser] = useState<ChatUser | null>(null) // null = Global Chat
+  const [groups, setGroups] = useState<ChatGroup[]>([])
+  const [activeChat, setActiveChat] = useState<ActiveChat>(null)
 
-  // Typing indicator state: keyed by 'global' or `dm:${senderId}`
+  // Typing indicator state: keyed by `group:${groupId}` or `dm:${senderId}`
   const [typingUsersByRoom, setTypingUsersByRoom] = useState<Record<string, string[]>>({})
   const typingTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const isTypingRef = useRef(false)
 
-  // Unread counts: key is `userId` for DM or `'global'` for global chat
+  // Unread counts: key is `dm:${userId}` or `group:${groupId}`
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({})
 
   // Notification permission
@@ -104,14 +117,19 @@ export default function ChatPage() {
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const selectedUserRef = useRef<ChatUser | null>(null)
+  const activeChatRef = useRef<ActiveChat>(null)
+  const groupsRef = useRef<ChatGroup[]>([])
 
   const socket = getSocket()
 
-  // Keep selectedUserRef in sync
+  // Keep refs in sync for socket callbacks
   useEffect(() => {
-    selectedUserRef.current = selectedUser
-  }, [selectedUser])
+    activeChatRef.current = activeChat
+  }, [activeChat])
+
+  useEffect(() => {
+    groupsRef.current = groups
+  }, [groups])
 
   // Request notification permission
   useEffect(() => {
@@ -130,19 +148,31 @@ export default function ChatPage() {
     }
   }, [user, isLoading, router])
 
-  // Fetch Users
+  // Fetch Users & Groups
   useEffect(() => {
-    if (!token) return
+    if (!token || !user) return
+
     fetch(`${getApiUrl()}/api/users`, {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then(res => res.json())
       .then(data => {
         if (Array.isArray(data)) {
-          setAllUsers(data.filter(u => u.username !== user?.username))
+          setAllUsers(data.filter(u => u.username !== user.username))
         }
       })
       .catch(err => console.error('Failed to load users', err))
+
+    fetch(`${getApiUrl()}/api/groups`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then(res => res.json())
+      .then(data => {
+        if (Array.isArray(data)) {
+          setGroups(data)
+        }
+      })
+      .catch(err => console.error('Failed to load groups', err))
   }, [token, user])
 
   // Show browser notification
@@ -180,25 +210,21 @@ export default function ChatPage() {
     }
 
     const handleMessage = (msg: ChatMessage) => {
-      const currentSelected = selectedUserRef.current
+      const current = activeChatRef.current
       const isFromMe = msg.user === user.username
 
       // Determine if this message belongs to the current view
       const isInCurrentView = (() => {
-        if (msg.isPrivate) {
-          // Private message: show only if I'm in the DM with this user
-          if (!currentSelected) return false
-          if (isFromMe) {
-            // I sent it — show if I'm viewing the receiver's chat
-            return currentSelected.id === msg.receiverId
-          } else {
-            // They sent it — show if I'm viewing the sender's chat
-            return currentSelected.id === msg.senderId
-          }
-        } else {
-          // Global message: show only if I'm in global view
-          return !currentSelected
+        if (msg.groupId != null) {
+          return current?.type === 'group' && current.group.id === msg.groupId
         }
+        if (msg.isPrivate) {
+          if (current?.type !== 'dm') return false
+          return isFromMe
+            ? current.user.id === msg.receiverId
+            : current.user.id === msg.senderId
+        }
+        return false
       })()
 
       if (!isFromMe) {
@@ -209,23 +235,28 @@ export default function ChatPage() {
           }
         } else {
           // Not in current view — increment unread count
-          const key = msg.isPrivate && msg.senderId ? String(msg.senderId) : 'global'
-          setUnreadCounts(prev => ({
-            ...prev,
-            [key]: (prev[key] || 0) + 1
-          }))
+          const key = msg.groupId != null
+            ? `group:${msg.groupId}`
+            : (msg.isPrivate && msg.senderId ? `dm:${msg.senderId}` : null)
 
-          // Show browser notification
+          if (key) {
+            setUnreadCounts(prev => ({
+              ...prev,
+              [key]: (prev[key] || 0) + 1
+            }))
+          }
+
+          const groupName = msg.groupId != null
+            ? groupsRef.current.find(g => g.id === msg.groupId)?.name || 'Group'
+            : ''
           showNotification(
-            msg.isPrivate ? `${msg.user} (DM)` : `${msg.user} in Global`,
+            msg.groupId != null ? `${msg.user} in ${groupName}` : `${msg.user} (DM)`,
             msg.text || '📷 Sent an image'
           )
         }
 
         // Clear typing indicator for this user in the matching chat
-        const roomKey = msg.isPrivate
-          ? (msg.senderId != null ? `dm:${msg.senderId}` : undefined)
-          : 'global'
+        const roomKey = getTypingRoomKey(msg.isPrivate, msg.senderId, msg.groupId) ?? undefined
         setTypingUsersByRoom(prev => removeTypingUser(prev, msg.user, roomKey))
       }
 
@@ -236,18 +267,16 @@ export default function ChatPage() {
     }
 
     const handleTyping = (data: TypingPayload | string) => {
-      const username = typeof data === 'string' ? data : data.username
-      const isPrivate = typeof data === 'string' ? false : Boolean(data.isPrivate)
-      const senderId = typeof data === 'string' ? undefined : data.senderId
+      if (typeof data === 'string') return
+      if (data.username === user.username || data.senderId === user.id) return
 
-      if (username === user.username || senderId === user.id) return
-      if (isPrivate && senderId == null) return
+      const roomKey = getTypingRoomKey(data.isPrivate, data.senderId, data.groupId)
+      if (!roomKey) return
 
-      const roomKey = getTypingRoomKey(isPrivate, senderId)
       setTypingUsersByRoom(prev => {
         const existing = prev[roomKey] || []
-        if (existing.includes(username)) return prev
-        return { ...prev, [roomKey]: [...existing, username] }
+        if (existing.includes(data.username)) return prev
+        return { ...prev, [roomKey]: [...existing, data.username] }
       })
     }
 
@@ -260,9 +289,13 @@ export default function ChatPage() {
         setTypingUsersByRoom(prev => removeTypingUser(prev, data.username))
         return
       }
-      if (data.isPrivate && data.senderId == null) return
-      const roomKey = getTypingRoomKey(data.isPrivate, data.senderId)
+      const roomKey = getTypingRoomKey(data.isPrivate, data.senderId, data.groupId)
+      if (!roomKey) return
       setTypingUsersByRoom(prev => removeTypingUser(prev, data.username, roomKey))
+    }
+
+    const handleGroupCreated = (newGroup: ChatGroup) => {
+      setGroups(prev => (prev.some(g => g.id === newGroup.id) ? prev : [newGroup, ...prev]))
     }
 
     const handleMessageRead = (data: { readBy: number; readAt: number }) => {
@@ -281,6 +314,7 @@ export default function ChatPage() {
     socket.on('message', handleMessage)
     socket.on('typing', handleTyping)
     socket.on('stop-typing', handleStopTyping)
+    socket.on('group-created', handleGroupCreated)
     socket.on('message-read', handleMessageRead)
 
     return () => {
@@ -290,6 +324,7 @@ export default function ChatPage() {
       socket.off('message', handleMessage)
       socket.off('typing', handleTyping)
       socket.off('stop-typing', handleStopTyping)
+      socket.off('group-created', handleGroupCreated)
       socket.off('message-read', handleMessageRead)
       socket.disconnect()
     }
@@ -297,13 +332,16 @@ export default function ChatPage() {
 
   // Fetch History when switching rooms
   useEffect(() => {
-    if (!user) return
+    if (!user || !activeChat) {
+      setMessages([])
+      return
+    }
 
     setMessages([]) // Clear old messages
 
-    const url = selectedUser
-      ? `${getApiUrl()}/api/messages?userId=${selectedUser.id}`
-      : `${getApiUrl()}/api/messages`
+    const url = activeChat.type === 'group'
+      ? `${getApiUrl()}/api/messages?groupId=${activeChat.group.id}`
+      : `${getApiUrl()}/api/messages?userId=${activeChat.user.id}`
 
     fetch(url, {
       headers: {
@@ -318,53 +356,61 @@ export default function ChatPage() {
       .catch(err => console.error('Failed to load history', err))
 
     // Clear unread count for this chat
-    if (selectedUser) {
-      setUnreadCounts(prev => {
-        const next = { ...prev }
-        delete next[String(selectedUser.id)]
-        return next
-      })
-      // Mark messages as read
-      socket.emit('mark-read', { senderId: selectedUser.id })
-    } else {
-      setUnreadCounts(prev => {
-        const next = { ...prev }
-        delete next['global']
-        return next
-      })
-    }
+    const unreadKey = activeChat.type === 'group'
+      ? `group:${activeChat.group.id}`
+      : `dm:${activeChat.user.id}`
 
-  }, [selectedUser, user, token])
+    setUnreadCounts(prev => {
+      if (!(unreadKey in prev)) return prev
+      const next = { ...prev }
+      delete next[unreadKey]
+      return next
+    })
+
+    if (activeChat.type === 'dm') {
+      socket.emit('mark-read', { senderId: activeChat.user.id })
+    }
+  }, [activeChat, user, token])
 
   // Scroll to bottom
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, typingUsersByRoom, selectedUser])
+  }, [messages, typingUsersByRoom, activeChat])
 
-  const stopTypingNow = useCallback((targetId?: number) => {
+  const getTypingTarget = useCallback((chat: ActiveChat): { to?: number; groupId?: number } | null => {
+    if (!chat) return null
+    return chat.type === 'group' ? { groupId: chat.group.id } : { to: chat.user.id }
+  }, [])
+
+  const stopTypingNow = useCallback((target: { to?: number; groupId?: number } | null) => {
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current)
       typingTimeoutRef.current = null
     }
-    if (isTypingRef.current) {
+    if (isTypingRef.current && target) {
       isTypingRef.current = false
-      socket.emit('stop-typing', { to: targetId })
+      socket.emit('stop-typing', target)
+    } else {
+      isTypingRef.current = false
     }
   }, [socket])
 
   // Stop typing in the previous room when switching chats or unmounting
   useEffect(() => {
-    const targetId = selectedUser?.id
+    const target = getTypingTarget(activeChat)
     return () => {
-      stopTypingNow(targetId)
+      stopTypingNow(target)
     }
-  }, [selectedUser?.id, stopTypingNow])
+  }, [activeChat, getTypingTarget, stopTypingNow])
 
   // Typing event handler with debounce
   const handleTypingEmit = useCallback(() => {
+    const target = getTypingTarget(activeChat)
+    if (!target) return
+
     if (!isTypingRef.current) {
       isTypingRef.current = true
-      socket.emit('typing', { to: selectedUser?.id })
+      socket.emit('typing', target)
     }
 
     // Clear existing timeout
@@ -375,25 +421,31 @@ export default function ChatPage() {
     // Set new timeout to stop typing after 2s of no input
     typingTimeoutRef.current = setTimeout(() => {
       isTypingRef.current = false
-      socket.emit('stop-typing', { to: selectedUser?.id })
+      socket.emit('stop-typing', target)
     }, 2000)
-  }, [selectedUser, socket])
+  }, [activeChat, getTypingTarget, socket])
 
   // Handlers
   const handleSend = () => {
-    if ((!messageInput.trim() && selectedImages.length === 0)) return
+    if (!activeChat || (!messageInput.trim() && selectedImages.length === 0)) return
 
-    const payload = {
-      text: messageInput.trim(),
-      images: selectedImages.length > 0 ? selectedImages : undefined,
-      receiverId: selectedUser?.id // If null, it's global
-    }
+    const payload = activeChat.type === 'group'
+      ? {
+          text: messageInput.trim(),
+          images: selectedImages.length > 0 ? selectedImages : undefined,
+          groupId: activeChat.group.id
+        }
+      : {
+          text: messageInput.trim(),
+          images: selectedImages.length > 0 ? selectedImages : undefined,
+          receiverId: activeChat.user.id
+        }
 
     socket.emit('message', payload)
     setMessageInput('')
     setSelectedImages([])
 
-    stopTypingNow(selectedUser?.id)
+    stopTypingNow(getTypingTarget(activeChat))
   }
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -401,7 +453,7 @@ export default function ChatPage() {
     if (e.target.value.trim()) {
       handleTypingEmit()
     } else {
-      stopTypingNow(selectedUser?.id)
+      stopTypingNow(getTypingTarget(activeChat))
     }
   }
 
@@ -425,8 +477,16 @@ export default function ChatPage() {
   if (isLoading || !user) return <div className="h-screen flex items-center justify-center bg-indigo-900 text-white"><Loader2 className="animate-spin" /></div>
 
   // Filter typing users relevant to current view
-  const currentTypingRoomKey = selectedUser ? `dm:${selectedUser.id}` : 'global'
-  const relevantTypingUsers = typingUsersByRoom[currentTypingRoomKey] || []
+  const currentTypingRoomKey = activeChat
+    ? (activeChat.type === 'group' ? `group:${activeChat.group.id}` : `dm:${activeChat.user.id}`)
+    : null
+  const relevantTypingUsers = currentTypingRoomKey ? (typingUsersByRoom[currentTypingRoomKey] || []) : []
+
+  const handleGroupCreated = (newGroup: ChatGroup) => {
+    setGroups(prev => (prev.some(g => g.id === newGroup.id) ? prev : [newGroup, ...prev]))
+    setActiveChat({ type: 'group', group: newGroup })
+    setIsMobileSidebarOpen(false)
+  }
 
   // Total unread count for all chats
   const totalUnread = Object.values(unreadCounts).reduce((sum, count) => sum + count, 0)
@@ -458,27 +518,53 @@ export default function ChatPage() {
         </div>
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {/* Global Chat */}
-          <div
-            onClick={() => {
-              setSelectedUser(null)
-              setIsMobileSidebarOpen(false)
-            }}
-            className={`p-3 rounded-xl cursor-pointer flex items-center gap-3 transition-colors ${selectedUser === null ? 'bg-indigo-600 shadow-md' : 'hover:bg-slate-700'}`}
-          >
-            <div className="w-10 h-10 rounded-full bg-slate-600 flex items-center justify-center">
-              <Users size={20} className="text-slate-300" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-medium">Global Chat</div>
-              <div className="text-xs text-slate-400">Public room</div>
-            </div>
-            {(unreadCounts['global'] || 0) > 0 && (
-              <div className="unread-badge min-w-[20px] h-5 px-1.5 bg-indigo-500 rounded-full flex items-center justify-center text-xs font-bold">
-                {unreadCounts['global']}
-              </div>
-            )}
+          <div className="px-3 pt-2 pb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+              Group Chats
+            </span>
+            <button
+              onClick={() => setIsCreateGroupOpen(true)}
+              className="flex items-center gap-1 text-xs font-medium text-indigo-400 hover:text-indigo-300 bg-indigo-500/10 hover:bg-indigo-500/20 px-2 py-1 rounded-lg transition"
+              title="สร้างแชทกลุ่ม"
+            >
+              <Plus size={14} />
+              สร้างกลุ่ม
+            </button>
           </div>
+
+          {groups.length === 0 ? (
+            <div className="px-3 py-2 text-xs text-slate-500">
+              ยังไม่มีแชทกลุ่ม กด &quot;สร้างกลุ่ม&quot; เพื่อเริ่มต้น
+            </div>
+          ) : (
+            groups.map(group => {
+              const isSelected = activeChat?.type === 'group' && activeChat.group.id === group.id
+              const unread = unreadCounts[`group:${group.id}`] || 0
+              return (
+                <div
+                  key={group.id}
+                  onClick={() => {
+                    setActiveChat({ type: 'group', group })
+                    setIsMobileSidebarOpen(false)
+                  }}
+                  className={`p-3 rounded-xl cursor-pointer flex items-center gap-3 transition-colors ${isSelected ? 'bg-indigo-600 shadow-md' : 'hover:bg-slate-700'}`}
+                >
+                  <div className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${isSelected ? 'bg-indigo-500' : 'bg-slate-700'}`}>
+                    <Users size={18} className="text-slate-200" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="font-medium truncate">{group.name}</div>
+                    <div className="text-xs text-slate-400 truncate">{group.members.length} members</div>
+                  </div>
+                  {unread > 0 && (
+                    <div className="unread-badge min-w-[20px] h-5 px-1.5 bg-indigo-500 rounded-full flex items-center justify-center text-xs font-bold">
+                      {unread}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          )}
 
           <div className="px-3 pt-4 pb-2 text-xs font-semibold text-slate-500 uppercase tracking-wider">
             Direct Messages
@@ -486,15 +572,16 @@ export default function ChatPage() {
 
           {allUsers.map(u => {
             const isOnline = activeUserIds.includes(u.id)
-            const unread = unreadCounts[String(u.id)] || 0
+            const unread = unreadCounts[`dm:${u.id}`] || 0
+            const isSelected = activeChat?.type === 'dm' && activeChat.user.id === u.id
             return (
               <div
                 key={u.id}
                 onClick={() => {
-                  setSelectedUser(u)
+                  setActiveChat({ type: 'dm', user: u })
                   setIsMobileSidebarOpen(false)
                 }}
-                className={`p-3 rounded-xl cursor-pointer flex items-center gap-3 transition-colors ${selectedUser?.id === u.id ? 'bg-indigo-600 shadow-md' : 'hover:bg-slate-700'}`}
+                className={`p-3 rounded-xl cursor-pointer flex items-center gap-3 transition-colors ${isSelected ? 'bg-indigo-600 shadow-md' : 'hover:bg-slate-700'}`}
               >
                 <div className="relative">
                   {u.avatarUrl ? (
@@ -556,6 +643,14 @@ export default function ChatPage() {
       </aside>
 
       <ProfileModal isOpen={isProfileOpen} onClose={() => setIsProfileOpen(false)} />
+      <CreateGroupModal
+        isOpen={isCreateGroupOpen}
+        onClose={() => setIsCreateGroupOpen(false)}
+        users={allUsers}
+        activeUserIds={activeUserIds}
+        token={token}
+        onGroupCreated={handleGroupCreated}
+      />
 
       {/* Main Chat Area */}
       <main className="flex-1 flex flex-col bg-slate-900 relative">
@@ -572,7 +667,11 @@ export default function ChatPage() {
               </div>
             )}
           </button>
-          <h2 className="font-bold">{selectedUser ? selectedUser.username : 'Global Chat'}</h2>
+          <h2 className="font-bold truncate px-2">
+            {activeChat
+              ? (activeChat.type === 'group' ? activeChat.group.name : activeChat.user.username)
+              : 'Chat App'}
+          </h2>
           <button onClick={logout} className="p-2 hover:bg-slate-700 rounded-lg transition">
             <LogOut size={20} />
           </button>
@@ -581,22 +680,22 @@ export default function ChatPage() {
         {/* Desktop Header */}
         <header className="h-16 px-6 border-b border-slate-800 flex items-center justify-between hidden md:flex bg-slate-900/50 backdrop-blur-md sticky top-0 z-10">
           <div className="flex items-center gap-3">
-            {selectedUser ? (
+            {activeChat?.type === 'dm' ? (
               <>
-                {selectedUser.avatarUrl ? (
+                {activeChat.user.avatarUrl ? (
                   <img
-                    src={getAvatarUrl(selectedUser.avatarUrl) || ''}
-                    alt={`${selectedUser.username} avatar`}
+                    src={getAvatarUrl(activeChat.user.avatarUrl) || ''}
+                    alt={`${activeChat.user.username} avatar`}
                     className="w-10 h-10 rounded-full object-cover bg-slate-700"
                   />
                 ) : (
                   <div className="w-10 h-10 rounded-full bg-slate-700 flex items-center justify-center font-bold">
-                    {selectedUser.username.substring(0, 2).toUpperCase()}
+                    {activeChat.user.username.substring(0, 2).toUpperCase()}
                   </div>
                 )}
                 <div>
-                  <h2 className="font-bold text-lg">{selectedUser.username}</h2>
-                  {relevantTypingUsers.includes(selectedUser.username) ? (
+                  <h2 className="font-bold text-lg">{activeChat.user.username}</h2>
+                  {relevantTypingUsers.includes(activeChat.user.username) ? (
                     <span className="text-xs text-indigo-400 flex items-center gap-1">
                       typing
                       <span className="flex gap-0.5 ml-0.5">
@@ -610,13 +709,13 @@ export default function ChatPage() {
                   )}
                 </div>
               </>
-            ) : (
+            ) : activeChat?.type === 'group' ? (
               <>
                 <div className="w-10 h-10 rounded-full bg-indigo-600 flex items-center justify-center">
                   <Users size={20} />
                 </div>
                 <div>
-                  <h2 className="font-bold text-lg">Global Chat</h2>
+                  <h2 className="font-bold text-lg">{activeChat.group.name}</h2>
                   {relevantTypingUsers.length > 0 ? (
                     <span className="text-xs text-indigo-400 flex items-center gap-1">
                       {relevantTypingUsers.join(', ')} typing
@@ -627,8 +726,20 @@ export default function ChatPage() {
                       </span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-400">Public room for everyone</span>
+                    <span className="text-xs text-slate-400">
+                      {activeChat.group.members.length} members · {activeChat.group.members.map(m => m.username).join(', ')}
+                    </span>
                   )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="w-10 h-10 rounded-full bg-slate-800 flex items-center justify-center text-slate-400">
+                  <MessageSquare size={20} />
+                </div>
+                <div>
+                  <h2 className="font-bold text-lg text-slate-200">เลือกห้องแชท</h2>
+                  <span className="text-xs text-slate-400">เลือกแชทกลุ่มหรือเพื่อนจากแถบด้านซ้าย</span>
                 </div>
               </>
             )}
@@ -636,6 +747,25 @@ export default function ChatPage() {
         </header>
 
         {/* Messages */}
+        {!activeChat ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+            <div className="w-16 h-16 rounded-2xl bg-indigo-600/20 text-indigo-400 flex items-center justify-center mb-4">
+              <Users size={32} />
+            </div>
+            <h3 className="text-xl font-bold text-white mb-2">ยังไม่ได้เลือกห้องแชท</h3>
+            <p className="text-slate-400 text-sm max-w-sm mb-6">
+              เลือกแชทกลุ่มหรือข้อความส่วนตัวจากแถบด้านซ้าย หรือสร้างแชทกลุ่มใหม่เพื่อคุยกับเพื่อนหลายคนพร้อมกัน
+            </p>
+            <button
+              onClick={() => setIsCreateGroupOpen(true)}
+              className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-medium transition flex items-center gap-2 shadow-md"
+            >
+              <Plus size={18} />
+              สร้างแชทกลุ่มใหม่
+            </button>
+          </div>
+        ) : (
+        <>
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
           {messages.map((msg, i) => {
             const isMe = msg.user === user.username
@@ -733,7 +863,7 @@ export default function ChatPage() {
 
             <input
               className="flex-1 bg-transparent border-0 focus:ring-0 text-white placeholder-slate-500 py-3 max-h-32 p-2"
-              placeholder={`Message ${selectedUser ? selectedUser.username : 'everyone'}...`}
+              placeholder={`Message ${activeChat.type === 'group' ? activeChat.group.name : activeChat.user.username}...`}
               value={messageInput}
               onChange={handleInputChange}
               onKeyDown={e => e.key === 'Enter' && !e.shiftKey && (e.preventDefault(), handleSend())}
@@ -748,6 +878,8 @@ export default function ChatPage() {
             </button>
           </div>
         </div>
+        </>
+        )}
 
       </main>
     </div>

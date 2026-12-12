@@ -15,8 +15,32 @@ model User {
   createdAt DateTime  @default(now())
   
   // Relations
-  sentMessages     Message[] @relation("SentMessages")
-  receivedMessages Message[] @relation("ReceivedMessages")
+  sentMessages     Message[]     @relation("SentMessages")
+  receivedMessages Message[]     @relation("ReceivedMessages")
+  createdGroups    Group[]       @relation("CreatedGroups")
+  groupMemberships GroupMember[]
+}
+
+model Group {
+  id        Int           @id @default(autoincrement())
+  name      String
+  createdAt DateTime      @default(now())
+  creatorId Int
+  creator   User          @relation("CreatedGroups", fields: [creatorId], references: [id])
+  members   GroupMember[]
+  messages  Message[]
+}
+
+model GroupMember {
+  id       Int      @id @default(autoincrement())
+  groupId  Int
+  userId   Int
+  joinedAt DateTime @default(now())
+
+  group Group @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, userId])
 }
 
 model Message {
@@ -30,7 +54,11 @@ model Message {
   senderId  Int
   sender    User     @relation("SentMessages", fields: [senderId], references: [id])
   
-  // Receiver (Optional - Null means public chat)
+  // Receiver (Optional - set for DM)
   receiverId Int?
   receiver   User?   @relation("ReceivedMessages", fields: [receiverId], references: [id])
+
+  // Group (Optional - set for group chat)
+  groupId Int?
+  group   Group? @relation(fields: [groupId], references: [id], onDelete: Cascade)
 }

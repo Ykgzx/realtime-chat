@@ -165,6 +165,20 @@ app.prepare().then(() => {
         }
     })
 
+    const formatGroup = (group: {
+        id: number
+        name: string
+        creatorId: number
+        createdAt: Date
+        members: { user: { id: number; username: string; avatarUrl: string | null } }[]
+    }) => ({
+        id: group.id,
+        name: group.name,
+        creatorId: group.creatorId,
+        createdAt: group.createdAt.getTime(),
+        members: group.members.map(m => m.user)
+    })
+
     // Get All Users (for sidebar)
     server.get('/api/users', async (req: express.Request, res: express.Response) => {
         try {
@@ -179,40 +193,141 @@ app.prepare().then(() => {
         }
     })
 
-    // Get Message History
-    server.get('/api/messages', async (req: express.Request, res: express.Response) => {
+    // Get User's Groups
+    server.get('/api/groups', authenticateToken, async (req: express.Request, res: express.Response) => {
         try {
-            const { userId } = req.query
-            const currentUserId = req.headers['x-user-id']
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const reqUser = (req as any).user as JwtPayload
+            const groups = await prisma.group.findMany({
+                where: {
+                    members: { some: { userId: reqUser.userId } }
+                },
+                include: {
+                    members: {
+                        include: {
+                            user: { select: { id: true, username: true, avatarUrl: true } }
+                        }
+                    }
+                },
+                orderBy: { createdAt: 'desc' }
+            })
+            res.json(groups.map(formatGroup))
+        } catch (error) {
+            console.error('Fetch groups error:', error)
+            res.status(500).json({ error: 'Failed to fetch groups' })
+        }
+    })
+
+    // Create Group Chat
+    server.post('/api/groups', authenticateToken, async (req: express.Request, res: express.Response) => {
+        try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const reqUser = (req as any).user as JwtPayload
+            const { name, memberIds } = req.body as { name?: string; memberIds?: number[] }
+            const trimmedName = typeof name === 'string' ? name.trim() : ''
+
+            if (!trimmedName) {
+                return res.status(400).json({ error: 'Group name is required' })
+            }
+
+            const rawIds = Array.isArray(memberIds)
+                ? memberIds.map(Number).filter(id => Number.isInteger(id) && id > 0)
+                : []
+            const uniqueMemberIds = Array.from(new Set([reqUser.userId, ...rawIds]))
+
+            if (uniqueMemberIds.length < 2) {
+                return res.status(400).json({ error: 'Please select at least 1 member' })
+            }
+
+            const group = await prisma.group.create({
+                data: {
+                    name: trimmedName,
+                    creatorId: reqUser.userId,
+                    members: {
+                        create: uniqueMemberIds.map(userId => ({ userId }))
+                    }
+                },
+                include: {
+                    members: {
+                        include: {
+                            user: { select: { id: true, username: true, avatarUrl: true } }
+                        }
+                    }
+                }
+            })
+
+            const payload = formatGroup(group)
+            const roomName = `group:${group.id}`
+
+            for (const memberId of uniqueMemberIds) {
+                const memberSocketId = onlineUsers.get(memberId)
+                if (memberSocketId) {
+                    io.sockets.sockets.get(memberSocketId)?.join(roomName)
+                    io.to(memberSocketId).emit('group-created', payload)
+                }
+            }
+
+            res.status(201).json(payload)
+        } catch (error) {
+            console.error('Create group error:', error)
+            res.status(500).json({ error: 'Failed to create group' })
+        }
+    })
+
+    // Get Message History (DM or Group)
+    server.get('/api/messages', authenticateToken, async (req: express.Request, res: express.Response) => {
+        try {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const reqUser = (req as any).user as JwtPayload
+            const { userId, groupId } = req.query
 
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            let whereClause: any = { receiverId: null }
+            let whereClause: any
 
-            if (userId && currentUserId) {
+            if (groupId) {
+                const gid = parseInt(String(groupId))
+                if (Number.isNaN(gid)) return res.status(400).json({ error: 'Invalid groupId' })
+
+                const membership = await prisma.groupMember.findUnique({
+                    where: { groupId_userId: { groupId: gid, userId: reqUser.userId } }
+                })
+                if (!membership) return res.status(403).json({ error: 'Not a member of this group' })
+
+                whereClause = { groupId: gid }
+            } else if (userId) {
                 const partnerId = parseInt(String(userId))
-                const myId = parseInt(String(currentUserId))
+                if (Number.isNaN(partnerId)) return res.status(400).json({ error: 'Invalid userId' })
+
                 whereClause = {
+                    groupId: null,
                     OR: [
-                        { senderId: myId, receiverId: partnerId },
-                        { senderId: partnerId, receiverId: myId }
+                        { senderId: reqUser.userId, receiverId: partnerId },
+                        { senderId: partnerId, receiverId: reqUser.userId }
                     ]
                 }
+            } else {
+                return res.json([])
             }
 
             const messages = await prisma.message.findMany({
                 where: whereClause,
                 include: { sender: { select: { username: true, avatarUrl: true } } },
                 orderBy: { createdAt: 'asc' },
-                take: 50
+                take: 100
             })
 
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const formatted = messages.map((m: any) => ({
+                id: m.id,
                 user: m.sender.username,
                 userAvatar: m.sender.avatarUrl,
                 text: m.content,
                 images: m.images ? JSON.parse(m.images) : undefined,
-                timestamp: m.createdAt.getTime()
+                timestamp: m.createdAt.getTime(),
+                isPrivate: m.isPrivate,
+                senderId: m.senderId,
+                receiverId: m.receiverId,
+                groupId: m.groupId
             }))
 
             res.json(formatted)
@@ -242,95 +357,96 @@ app.prepare().then(() => {
         onlineUsers.set(user.userId, socket.id)
         io.emit('online-users', Array.from(onlineUsers.keys()))
 
-        // Send message history
-        const messages = await prisma.message.findMany({
-            where: {
-                OR: [
-                    { isPrivate: false },
-                    { senderId: user.userId },
-                    { receiverId: user.userId }
-                ]
-            },
-            include: { sender: { select: { username: true, avatarUrl: true } } },
-            orderBy: { createdAt: 'asc' },
-            take: 100
+        // Join rooms for all groups the user belongs to
+        const userGroups = await prisma.groupMember.findMany({
+            where: { userId: user.userId },
+            select: { groupId: true }
         })
+        for (const membership of userGroups) {
+            socket.join(`group:${membership.groupId}`)
+        }
 
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        socket.emit('history', messages.map((m: any) => ({
-            id: m.id,
-            user: m.sender.username,
-            userAvatar: m.sender.avatarUrl,
-            text: m.content,
-            time: m.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            isPrivate: m.isPrivate,
-            receiverId: m.receiverId,
-            senderId: m.senderId
-        })))
-
-        socket.on('message', async (data: { text: string; to?: number; receiverId?: number; images?: string[] }) => {
+        socket.on('message', async (data: { text: string; to?: number; receiverId?: number; groupId?: number; images?: string[] }) => {
             try {
-                const receiverId = data.receiverId || data.to
+                const groupId = data.groupId ? Number(data.groupId) : null
+                const receiverId = !groupId && (data.receiverId || data.to) ? Number(data.receiverId || data.to) : null
+
+                if (!groupId && !receiverId) return
+
+                if (groupId) {
+                    const membership = await prisma.groupMember.findUnique({
+                        where: { groupId_userId: { groupId, userId: user.userId } }
+                    })
+                    if (!membership) return
+                    socket.join(`group:${groupId}`)
+                }
+
                 const newMessage = await prisma.message.create({
                     data: {
                         content: data.text || '',
                         senderId: user.userId,
-                        isPrivate: !!receiverId,
-                        receiverId: receiverId ? Number(receiverId) : null,
+                        isPrivate: Boolean(receiverId),
+                        receiverId,
+                        groupId,
                         images: data.images ? JSON.stringify(data.images) : null
                     },
                     include: { sender: { select: { username: true, avatarUrl: true } } }
                 })
 
                 const msgPayload = {
+                    id: newMessage.id,
                     user: user.username,
                     userAvatar: user.avatarUrl,
                     text: newMessage.content,
                     images: data.images,
                     timestamp: newMessage.createdAt.getTime(),
-                    isPrivate: newMessage.isPrivate
+                    isPrivate: newMessage.isPrivate,
+                    senderId: user.userId,
+                    receiverId,
+                    groupId
                 }
 
-                if (receiverId) {
-                    const receiverSocketId = onlineUsers.get(Number(receiverId))
+                if (groupId) {
+                    io.to(`group:${groupId}`).emit('message', msgPayload)
+                } else if (receiverId) {
+                    const receiverSocketId = onlineUsers.get(receiverId)
                     if (receiverSocketId) {
                         io.to(receiverSocketId).emit('message', msgPayload)
                     }
                     socket.emit('message', msgPayload)
-                } else {
-                    io.emit('message', msgPayload)
                 }
             } catch (error) {
                 console.error('Message save error:', error)
             }
         })
 
-        socket.on('typing', (data: { to?: number }) => {
-            const payload = {
-                username: user.username,
-                senderId: user.userId,
-                isPrivate: Boolean(data?.to)
-            }
-            if (data?.to) {
+        const emitTypingState = (event: 'typing' | 'stop-typing', data: { to?: number; groupId?: number }) => {
+            if (data?.groupId) {
+                const gid = Number(data.groupId)
+                socket.to(`group:${gid}`).emit(event, {
+                    username: user.username,
+                    senderId: user.userId,
+                    isPrivate: false,
+                    groupId: gid
+                })
+            } else if (data?.to) {
                 const receiverSocketId = onlineUsers.get(Number(data.to))
-                if (receiverSocketId) io.to(receiverSocketId).emit('typing', payload)
-            } else {
-                socket.broadcast.emit('typing', payload)
+                if (receiverSocketId) {
+                    io.to(receiverSocketId).emit(event, {
+                        username: user.username,
+                        senderId: user.userId,
+                        isPrivate: true
+                    })
+                }
             }
+        }
+
+        socket.on('typing', (data: { to?: number; groupId?: number }) => {
+            emitTypingState('typing', data)
         })
 
-        socket.on('stop-typing', (data: { to?: number }) => {
-            const payload = {
-                username: user.username,
-                senderId: user.userId,
-                isPrivate: Boolean(data?.to)
-            }
-            if (data?.to) {
-                const receiverSocketId = onlineUsers.get(Number(data.to))
-                if (receiverSocketId) io.to(receiverSocketId).emit('stop-typing', payload)
-            } else {
-                socket.broadcast.emit('stop-typing', payload)
-            }
+        socket.on('stop-typing', (data: { to?: number; groupId?: number }) => {
+            emitTypingState('stop-typing', data)
         })
 
         socket.on('disconnect', () => {
