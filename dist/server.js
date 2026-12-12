@@ -197,16 +197,11 @@ app.prepare().then(() => {
             });
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const formatted = messages.map((m) => ({
-                id: m.id,
                 user: m.sender.username,
                 userAvatar: m.sender.avatarUrl,
                 text: m.content,
                 images: m.images ? JSON.parse(m.images) : undefined,
-                timestamp: m.createdAt.getTime(),
-                senderId: m.senderId,
-                receiverId: m.receiverId,
-                isPrivate: m.isPrivate,
-                readAt: m.readAt ? m.readAt.getTime() : null
+                timestamp: m.createdAt.getTime()
             }));
             res.json(formatted);
         }
@@ -271,16 +266,12 @@ app.prepare().then(() => {
                     include: { sender: { select: { username: true, avatarUrl: true } } }
                 });
                 const msgPayload = {
-                    id: newMessage.id,
                     user: user.username,
                     userAvatar: user.avatarUrl,
                     text: newMessage.content,
                     images: data.images,
                     timestamp: newMessage.createdAt.getTime(),
-                    isPrivate: newMessage.isPrivate,
-                    senderId: user.userId,
-                    receiverId: receiverId ? Number(receiverId) : null,
-                    readAt: null
+                    isPrivate: newMessage.isPrivate
                 };
                 if (receiverId) {
                     const receiverSocketId = onlineUsers.get(Number(receiverId));
@@ -298,88 +289,42 @@ app.prepare().then(() => {
             }
         });
         socket.on('typing', (data) => {
-            if (data.to) {
-                io.to(`user:${data.to}`).emit('typing', user.username); // Note: Requires joining user rooms if not using socket.id map directly
-                // Using broadcast to all for simplicity or user specific rooms?
-                // The original code used io.to(socketId).
+            const payload = {
+                username: user.username,
+                senderId: user.userId,
+                isPrivate: Boolean(data === null || data === void 0 ? void 0 : data.to)
+            };
+            if (data === null || data === void 0 ? void 0 : data.to) {
                 const receiverSocketId = onlineUsers.get(Number(data.to));
                 if (receiverSocketId)
-                    io.to(receiverSocketId).emit('typing', user.username);
+                    io.to(receiverSocketId).emit('typing', payload);
             }
             else {
-                socket.broadcast.emit('typing', user.username);
+                socket.broadcast.emit('typing', payload);
             }
         });
         socket.on('stop-typing', (data) => {
-            if (data.to) {
+            const payload = {
+                username: user.username,
+                senderId: user.userId,
+                isPrivate: Boolean(data === null || data === void 0 ? void 0 : data.to)
+            };
+            if (data === null || data === void 0 ? void 0 : data.to) {
                 const receiverSocketId = onlineUsers.get(Number(data.to));
                 if (receiverSocketId)
-                    io.to(receiverSocketId).emit('stop-typing', user.username);
+                    io.to(receiverSocketId).emit('stop-typing', payload);
             }
             else {
-                socket.broadcast.emit('stop-typing', user.username);
-            }
-        });
-        // Mark messages as read
-        socket.on('mark-read', async (data) => {
-            try {
-                // Update all unread messages from this sender to this user
-                await prisma.message.updateMany({
-                    where: {
-                        senderId: data.senderId,
-                        receiverId: user.userId,
-                        readAt: null
-                    },
-                    data: { readAt: new Date() }
-                });
-                // Notify the sender that their messages were read
-                const senderSocketId = onlineUsers.get(data.senderId);
-                if (senderSocketId) {
-                    io.to(senderSocketId).emit('message-read', {
-                        readBy: user.userId,
-                        readAt: Date.now()
-                    });
-                }
-            }
-            catch (error) {
-                console.error('Mark read error:', error);
-            }
-        });
-        // Delete message
-        socket.on('delete-message', async (data) => {
-            try {
-                // Find the message first to verify ownership
-                const message = await prisma.message.findUnique({
-                    where: { id: data.messageId }
-                });
-                if (!message || message.senderId !== user.userId) {
-                    return; // Only sender can delete their own messages
-                }
-                // Delete from database
-                await prisma.message.delete({
-                    where: { id: data.messageId }
-                });
-                const deletePayload = { messageId: data.messageId };
-                // Broadcast deletion to relevant users
-                if (message.receiverId) {
-                    // Private message — notify receiver and sender
-                    const receiverSocketId = onlineUsers.get(message.receiverId);
-                    if (receiverSocketId) {
-                        io.to(receiverSocketId).emit('message-deleted', deletePayload);
-                    }
-                    socket.emit('message-deleted', deletePayload);
-                }
-                else {
-                    // Global message — notify everyone
-                    io.emit('message-deleted', deletePayload);
-                }
-            }
-            catch (error) {
-                console.error('Delete message error:', error);
+                socket.broadcast.emit('stop-typing', payload);
             }
         });
         socket.on('disconnect', () => {
             onlineUsers.delete(user.userId);
+            socket.broadcast.emit('stop-typing', {
+                username: user.username,
+                senderId: user.userId,
+                all: true
+            });
             io.emit('online-users', Array.from(onlineUsers.keys()));
         });
     });
