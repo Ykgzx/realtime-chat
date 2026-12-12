@@ -306,28 +306,40 @@ app.prepare().then(() => {
         })
 
         socket.on('typing', (data: { to?: number }) => {
-            if (data.to) {
-                io.to(`user:${data.to}`).emit('typing', user.username) // Note: Requires joining user rooms if not using socket.id map directly
-                // Using broadcast to all for simplicity or user specific rooms?
-                // The original code used io.to(socketId).
+            const payload = {
+                username: user.username,
+                senderId: user.userId,
+                isPrivate: Boolean(data?.to)
+            }
+            if (data?.to) {
                 const receiverSocketId = onlineUsers.get(Number(data.to))
-                if (receiverSocketId) io.to(receiverSocketId).emit('typing', user.username)
+                if (receiverSocketId) io.to(receiverSocketId).emit('typing', payload)
             } else {
-                socket.broadcast.emit('typing', user.username)
+                socket.broadcast.emit('typing', payload)
             }
         })
 
         socket.on('stop-typing', (data: { to?: number }) => {
-            if (data.to) {
+            const payload = {
+                username: user.username,
+                senderId: user.userId,
+                isPrivate: Boolean(data?.to)
+            }
+            if (data?.to) {
                 const receiverSocketId = onlineUsers.get(Number(data.to))
-                if (receiverSocketId) io.to(receiverSocketId).emit('stop-typing', user.username)
+                if (receiverSocketId) io.to(receiverSocketId).emit('stop-typing', payload)
             } else {
-                socket.broadcast.emit('stop-typing', user.username)
+                socket.broadcast.emit('stop-typing', payload)
             }
         })
 
         socket.on('disconnect', () => {
             onlineUsers.delete(user.userId)
+            socket.broadcast.emit('stop-typing', {
+                username: user.username,
+                senderId: user.userId,
+                all: true
+            })
             io.emit('online-users', Array.from(onlineUsers.keys()))
         })
     })
